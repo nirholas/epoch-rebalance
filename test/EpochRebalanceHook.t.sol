@@ -242,6 +242,37 @@ contract EpochRebalanceHookTest is ForgeTest {
         );
     }
 
+    function test_aLaterDepositPaysAtLeastItsProRataShareOfBothReserves() public {
+        // Rounding a deposit down hands the depositor a fraction of a unit per side from everyone already in. Tiny
+        // per deposit, but the direction is wrong, so the amounts taken are rounded up instead.
+        swap(poolKey, true, -3e18, ZERO_BYTES);
+        (uint256 r0, uint256 r1) = hook.reserves();
+        uint256 supply = hook.totalSupply();
+        uint256 before0 = IERC20(Currency.unwrap(currency0)).balanceOf(address(this));
+        uint256 before1 = IERC20(Currency.unwrap(currency1)).balanceOf(address(this));
+        uint256 sharesBefore = hook.balanceOf(address(this));
+
+        hook.addLiquidity(
+            BaseCustomAccounting.AddLiquidityParams({
+                amount0Desired: 1e12,
+                amount1Desired: 1e12,
+                amount0Min: 0,
+                amount1Min: 0,
+                deadline: block.timestamp + 1,
+                tickLower: 0,
+                tickUpper: 0,
+                userInputSalt: bytes32(0)
+            })
+        );
+
+        uint256 minted = hook.balanceOf(address(this)) - sharesBefore;
+        uint256 paid0 = before0 - IERC20(Currency.unwrap(currency0)).balanceOf(address(this));
+        uint256 paid1 = before1 - IERC20(Currency.unwrap(currency1)).balanceOf(address(this));
+        assertGt(minted, 0, "the deposit minted shares");
+        assertGe(paid0 * supply, minted * r0, "paid less currency0 than the shares are worth");
+        assertGe(paid1 * supply, minted * r1, "paid less currency1 than the shares are worth");
+    }
+
     function test_theFirstDepositMintsSharesToTheCallerAndLocksAThousand() public view {
         assertEq(hook.balanceOf(address(this)), 100e18 - 1_000, "the depositor holds the rest");
         assertEq(hook.balanceOf(address(hook)), 1_000, "the minimum is locked in the hook");
