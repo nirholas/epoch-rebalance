@@ -14,10 +14,26 @@ PoolKey memory key = PoolKey({
     hooks: IHooks(address(hook))
 });
 
-poolManager.initialize(key, startingSqrtPriceX96);
+// The schedule, fee and share token are constructor arguments. 80% on currency0
+// falling to 50% over 30 days, 0.30% fee.
+EpochRebalanceHook.Checkpoint[] memory schedule = new EpochRebalanceHook.Checkpoint[](2);
+schedule[0] = EpochRebalanceHook.Checkpoint({time: uint64(block.timestamp), weight0Bps: 8_000});
+schedule[1] = EpochRebalanceHook.Checkpoint({time: uint64(block.timestamp + 30 days), weight0Bps: 5_000});
+// Deployed to an address carrying the 0x2a88 flag bits (see deploying.md).
+EpochRebalanceHook hook = new EpochRebalanceHook{salt: salt}(poolManager, schedule, 30, "Epoch LP", "EPOCH-LP");
+
+poolManager.initialize(key, startingSqrtPriceX96); // the curve ignores the price: the first deposit sets it
+
+// Liquidity goes through the hook (the PoolManager path reverts with LiquidityOnlyViaHook).
+// Ticks are ignored. Shares are minted to msg.sender.
+hook.addLiquidity(params);
 ```
 
+`fee` in the key is never charged: the hook's own `swapFeeBps` is. One hook serves one pool, and a second `initialize` with it is rejected.
+
 ## From TypeScript
+
+`@hookforge/sdk` is not published to npm. Build it from a clone of [HookForge](https://github.com/nirholas/hookforge) (`npm run build -w @hookforge/registry -w @hookforge/sdk`).
 
 ```ts
 import {getHook, hookAddress, poolKeyFor, poolId} from "@hookforge/sdk";

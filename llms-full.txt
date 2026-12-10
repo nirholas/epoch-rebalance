@@ -1,31 +1,43 @@
 # epoch-rebalance
 
-> An index whose whole future is fixed before anybody deposits: the pool's target allocation glides along a schedule written at deployment, and nobody, including the deployer, can change it afterwards.
+> EpochRebalance is a Uniswap v4 hook that turns a pool into a two-token index whose weight on currency0 glides along a schedule of up to 8 checkpoints fixed at deployment, on the weighted curve x^w * y^(1-w) = k. Schedule, fee and share token immutable; one hook, one pool; no owner. Unaudited.
 
 # EpochRebalance
 
-**An index whose whole future is fixed before anybody deposits: the pool's target allocation glides along a schedule written at deployment, and nobody, including the deployer, can change it afterwards.**
-
-A production Uniswap v4 hook. It holds no funds and takes no fee for itself. No owner, no pause switch, no upgrade path.
+EpochRebalance is a Uniswap v4 hook that turns a pool into a two-token index whose target weights follow a schedule written at deployment: the weight on currency0 glides linearly between up to 8 checkpoints, and nobody, including the deployer, can change the schedule afterwards. It replaces the swap curve with the weighted geometric mean `x^w * y^(1-w) = k` where `w` moves with time. The schedule, swap fee and share token are fixed at deployment, one hook serves one pool, and it has no owner. Unaudited.
 
 - **Site:** https://epoch-rebalance.pages.dev
 - **Catalogue:** https://hookforge.pages.dev
 - **Contract:** [`src/hooks/EpochRebalanceHook.sol`](src/hooks/EpochRebalanceHook.sol)
 - **Licence:** Apache-2.0
 
+## What it does
+
+| | |
+| --- | --- |
+| Curve | Weighted geometric mean `x^w * y^(1-w) = k`, with `w` the target weight on currency0 at the current block time, read from the schedule. |
+| Schedule | 1 to 8 checkpoints `(time, weight0Bps)`, strictly ascending in time, each weight between 1000 and 9000 basis points. Linear between checkpoints, flat before the first and after the last. |
+| Callbacks | `beforeInitialize`, `beforeAddLiquidity`, `beforeRemoveLiquidity`, `beforeSwap`, `beforeSwapReturnsDelta` (5 of 14). Mask `0x2a88`. |
+| Fee | One static fee, `swapFeeBps`, fixed at deployment. It stays in the reserves for providers; the hook keeps nothing for itself. |
+| Where the funds sit | In the hook, as ERC-6909 claims on the `PoolManager`. Providers hold an ERC-20 share token and burn it to withdraw pro rata. |
+| Pools served | Exactly one. The first pool that initializes with the hook binds it. |
+| Admin | None. No owner, pause, upgrade path or schedule setter in the contract. |
+
 ## How it works
 
-A weighted pool is already an index fund. Holding `x^w * y^(1-w)` constant keeps the value split at `w` to `1-w` without anybody trading, because arbitrageurs restore the ratio for free every time the price moves. That result is Balancer's and it is why weighted pools are described as self-rebalancing.
+A weighted pool is already an index fund: holding `x^w * y^(1-w)` constant keeps the value split at `w` to `1-w`, because arbitrageurs trade the pool back to that split whenever the market price moves. That is Balancer's result. What a managed index also needs is a target that changes, and the usual way is an owner call that starts a gradual weight update, which means a provider's exposure can be changed by whoever holds the key.
 
-What a real index also needs is reconstitution: the target itself changes. Balancer does this with an owner call that starts a gradual weight update, and that is the part worth improving on, for two reasons. The first is trust.
+EpochRebalance writes the whole future into the constructor instead. `weightAtBps(timestamp)` returns the weight on currency0 at any time, and `schedule()` returns every checkpoint, so a provider can read the pool's allocation on every future date before depositing. `time` is an absolute Unix timestamp in seconds, not an offset from deployment; a schedule may start in the past or in the future, and a pool deployed ahead of its first checkpoint holds that checkpoint's weight until it arrives.
 
-A provider deposits into a 60/40 pool and the owner can make it 20/80 next week. Whatever the governance around that key, the provider's exposure is not theirs to control, and the pool's terms are a promise rather than a property. The second is the rebalance itself.
+The glide is linear and computed in whole basis points, so the weight changes in steps of 1 bp (on a 3000 bp move over 30 days that is one step about every 14 minutes) rather than in one jump at a date. A test walks the schedule a day at a time and asserts that no single day moves the weight by more than one day's share of the glide.
 
-A weight change is a trade the pool must do, and if it happens as one step the whole trade is available at one price in one block, which is the most arbitrageable shape a rebalance can have. Every index that reconstitutes on a known date pays for this, and it has a name: index front-running. This hook fixes both by fixing the schedule.
+The hook never trades on its own. When the weight changes the pool's reserves do not, so the price it quotes moves: `spotPrice()` is `(y / (1 - w)) / (x / w)` for reserves `x` and `y`. Arbitrageurs then trade the reserves towards the new split, and that is the rebalance. The providers bear what those trades cost, so the glide spreads the cost over its length rather than removing it. A test holds the reserves still across a checkpoint and asserts the quoted price moved.
 
-Weight checkpoints are set at construction and interpolated linearly between, so the pool's allocation on any future date is computable by anyone from the moment it exists. A provider knows what they are joining for the whole life of the pool. And because the weight moves continuously rather than in a step, the rebalancing flow is spread across the glide instead of concentrated into one block: there is no single moment worth racing to, because at every moment only an instant's worth of the trade is available.
+Selling `dx` of currency0 returns `dy = y * (1 - (x / (x + dx))^(w / (1 - w)))` at the weight in force at that block. The exponent is a real number, so the maths runs in 60.18 fixed point on PRB Math's `pow`, and every quote rounds against the trader. The fee is charged on the unspecified side of the swap and joins the reserves. `quote`, `quoteGross` and `quoteFee` return the numbers a swap will settle at.
 
-The same mechanism is a liquidity bootstrapping pool when the schedule is two points and the first weight is lopsided, so this covers that case without a separate contract.
+The hook replaces the swap in `beforeSwap`: it takes the whole specified amount, settles the quoted amount and returns a delta, so v4's own swap step has nothing left to price and the pool key's `fee` field is never charged. Liquidity does not use ticks. Providers call `addLiquidity` and `removeLiquidity` on the hook itself (the `PoolManager` path reverts with `LiquidityOnlyViaHook`), the first deposit mints the geometric mean of what it supplied (1000 shares locked in the hook for good), and later deposits are trimmed to the reserve ratio. Shares go to the account that called `addLiquidity`.
+
+A two-checkpoint schedule that starts at a high weight and falls, for example 9000 then 5000 basis points, has the shape of a liquidity bootstrapping pool.
 
 ## Prior art
 
@@ -37,18 +49,56 @@ The schedule cannot respond to anything. An index that needs to react to a delis
 
 ## Using it
 
-Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Fix them for a pool key whose pool does not exist yet, then initialize. Nobody can change them afterwards, including you.
+The schedule, fee and share token are constructor arguments, fixed for the life of the hook. Deploy one hook per pool, then initialize the pool with the hook's address in the key.
 
 ```solidity
-// This hook needs no configuration.
+// 80% on currency0 falling to 50% over 30 days, 0.30% fee, ERC-20 share token "Epoch LP".
+EpochRebalanceHook.Checkpoint[] memory schedule = new EpochRebalanceHook.Checkpoint[](2);
+schedule[0] = EpochRebalanceHook.Checkpoint({time: uint64(block.timestamp), weight0Bps: 8_000});
+schedule[1] = EpochRebalanceHook.Checkpoint({time: uint64(block.timestamp + 30 days), weight0Bps: 5_000});
 
-poolManager.initialize(key, startingSqrtPriceX96);
+EpochRebalanceHook hook = new EpochRebalanceHook{salt: salt}(poolManager, schedule, 30, "Epoch LP", "EPOCH-LP");
+
+poolManager.initialize(key, startingSqrtPriceX96); // key.hooks = IHooks(address(hook))
+
+// Liquidity goes through the hook, not the PoolManager.
+hook.addLiquidity(
+    BaseCustomAccounting.AddLiquidityParams({
+        amount0Desired: 80e18,
+        amount1Desired: 20e18,
+        amount0Min: 0,
+        amount1Min: 0,
+        deadline: block.timestamp + 1,
+        tickLower: 0,
+        tickUpper: 0,
+        userInputSalt: bytes32(0)
+    })
+);
 ```
 
+On a live chain the hook address must carry the flag bits, so `script/Deploy.s.sol` mines a CREATE2 salt and reads the constructor arguments from the environment (see Deploy below). Swaps then go through any v4 router; read `hook.quote(zeroForOne, exactInput, amount)` first and `hook.currentWeightBps()` for the weight in force.
 
 ### Parameters
 
-This hook takes no per-pool configuration.
+| Parameter | Unit | Limits |
+| --- | --- | --- |
+| `schedule` (`time`) | Unix timestamp in seconds, as a `uint64`. | Strictly ascending, else `InvalidSchedule()`. |
+| `schedule` (`weight0Bps`) | Target weight on currency0 in basis points (`5000` = 50%), as a `uint16`. | 1000 to 9000 inclusive, else `InvalidSchedule()`. |
+| `schedule` (length) | Number of checkpoints. | 1 to 8 (`MAX_CHECKPOINTS`), else `InvalidSchedule()`. One checkpoint is a fixed-weight pool. |
+| `swapFeeBps` | Basis points of the curve's quoted amount. | Below 10000, else `InvalidFee()`. Nothing else bounds it, so a deployer can set a fee of 99.99%. |
+| `shareName`, `shareSymbol` | Name and symbol of the ERC-20 liquidity share token. | Any strings. |
+
+The `sqrtPriceX96` passed to `initialize` is not read by the curve. The opening price comes from the first deposit: the pool quotes `(y / (1 - w)) / (x / w)`, so 100 of each into a pool at 80% weight opens at a price of 4 currency1 per currency0, not 1. A first deposit whose value is not split at the current weight opens at a price the market will trade away. A pool with no liquidity cannot be quoted (`NoLiquidity()`).
+
+## What it does not do
+
+- It does not rebalance by itself. The reserves only change when someone swaps or adds or removes liquidity; the schedule moves the price the pool quotes, and traders do the rebalancing.
+- It does not let the schedule, fee or share token change after deployment, and has no owner to change anything.
+- It does not serve more than one pool. A second `initialize` with the same hook reverts (`AlreadyInitialized`), so deploy one hook per pool.
+- It does not use ticks or ranges. There is no concentrated liquidity: the curve covers the whole price range.
+- It does not take a fee for itself. The only fee is `swapFeeBps`, and it stays in the reserves.
+- It does not protect providers from the cost of the glide. A pool on a schedule loses to arbitrage as its weight moves, and the fee is what offsets that.
+- It does not credit anyone but the caller of `addLiquidity`. Shares are minted to `msg.sender`.
 
 ## What it reverts with
 
@@ -109,7 +159,7 @@ forge build
 forge test
 ```
 
-Foundry 1.7 or newer, Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage).
+Foundry (the tests here run on 1.10.1), Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage).
 
 ## Deploy
 
@@ -121,14 +171,46 @@ forge script script/Deploy.s.sol --rpc-url $RPC_URL
 forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --verify
 ```
 
-Needs `PRIVATE_KEY` in the environment and a funded deployer on the target chain. See [`docs/deploying.md`](docs/deploying.md).
+Needs `PRIVATE_KEY`, `SCHEDULE_TIMES`, `SCHEDULE_WEIGHTS_BPS`, `SWAP_FEE_BPS`, `SHARE_NAME` and `SHARE_SYMBOL` in the environment (copy `.env.example`) and a funded deployer on the target chain. See [`docs/deploying.md`](docs/deploying.md).
 
 ## Status
 
-**Unaudited.** Built to an audited shape, on OpenZeppelin's audited hook bases, and tested against a real `PoolManager`. No third party has reviewed it. Read "where it does not help" above before putting money behind it.
+**Unaudited.** It extends OpenZeppelin's `BaseCustomCurve` hook base and is tested against a real `PoolManager` (21 Foundry tests, two of them fuzzed). No third party has reviewed it. Read "where it does not help" above before putting money behind it. Not affiliated with Uniswap Labs.
 
-Not affiliated with Uniswap Labs.
+## FAQ
 
-## Star History
+### What is EpochRebalance and how is it different from a Balancer weighted pool?
 
-[![Star History Chart](https://api.star-history.com/svg?repos=nirholas/epoch-rebalance&type=Date)](https://www.star-history.com/#nirholas/epoch-rebalance&Date)
+Both hold a weighted geometric mean. In a Balancer weighted pool a gradual weight update is started by the pool's owner. EpochRebalance has no owner and no setter: the whole weight schedule is passed to the constructor, readable through `schedule()` and `weightAtBps(timestamp)`, and cannot be revised, so a provider knows the pool's allocation on every future date when they deposit.
+
+### How does the weight schedule work?
+
+You pass 1 to 8 checkpoints, each an absolute Unix time and a weight on currency0 in basis points (1000 to 9000), with times strictly ascending. The weight is linear between checkpoints, flat at the first weight before the first checkpoint and flat at the last weight after the last one. `currentWeightBps()` returns it now.
+
+### Can I build a liquidity bootstrapping pool with it?
+
+A two-checkpoint schedule that starts at a high weight on the token being sold and falls, for example 9000 then 5000 basis points, has that shape. Weights are limited to 1000 to 9000, so the extremes a dedicated bootstrapping pool might use are not available.
+
+### Can the schedule be changed after deployment?
+
+No. There is no owner and no function that writes the schedule. To change it, deploy a new hook.
+
+### What price does the pool open at?
+
+The one the first deposit implies: `(y / (1 - w)) / (x / w)` at the weight in force. The `sqrtPriceX96` passed to `initialize` is ignored. Deposit your value split at the current weight (for 80% on currency0, 80 of currency0's value and 20 of currency1's) or the pool opens mispriced.
+
+### Who pays for the rebalancing?
+
+Liquidity providers. When the weight moves the quoted price moves with no trade, and arbitrageurs trade the reserves towards the new split. The glide spreads that over its length instead of concentrating it in one block, which does not make it free. The swap fee, which stays in the reserves, is what offsets it.
+
+### Can one deployment serve several pools?
+
+No. The hook binds to the first pool that initializes with it and refuses a second one. Deploy one hook per pool, each with its own schedule, fee and share token.
+
+### How do I add or remove liquidity?
+
+Call `addLiquidity` and `removeLiquidity` on the hook, not on the `PoolManager` (that path reverts with `LiquidityOnlyViaHook`). You receive ERC-20 shares at `msg.sender`, burn them to withdraw both tokens pro rata, and the first deposit locks 1000 shares in the hook permanently. `tickLower` and `tickUpper` are ignored.
+
+### Is it audited or deployed, and how do I deploy it?
+
+It is unaudited, and nothing in this repository is a deployment: `hook.json` lists no deployed addresses. Set `SCHEDULE_TIMES` and `SCHEDULE_WEIGHTS_BPS` (comma-separated lists of the same length), `SWAP_FEE_BPS`, `SHARE_NAME` and `SHARE_SYMBOL` (see `.env.example`) plus `PRIVATE_KEY` and `RPC_URL`, then run `forge script script/Deploy.s.sol --rpc-url $RPC_URL` for a dry run and add `--broadcast --verify` to send it. `test/DeployScript.t.sol` proves the script's arguments are the ones the hook constructor accepts. An earlier version of the script did not compile at all (it declared the schedule with a type that does not exist in Solidity).

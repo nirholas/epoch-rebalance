@@ -2,7 +2,7 @@
   "name": "epoch-rebalance",
   "version": "1.0.0",
   "private": true,
-  "description": "An index whose whole future is fixed before anybody deposits: the pool's target allocation glides along a schedule written at deployment, and nobody, including the deployer, can change it afterwards.",
+  "description": "EpochRebalance is a Uniswap v4 hook that turns a pool into a two-token index whose weight on currency0 glides along a schedule of up to 8 checkpoints fixed at deployment, on the weighted curve x^w * y^(1-w) = k. Schedule, fee and share token immutable; one hook, one pool; no owner. Unaudited.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -12,15 +12,18 @@
   "keywords": [
     "uniswap",
     "uniswap-v4",
+    "uniswap-v4-hooks",
     "uniswap-hooks",
-    "defi",
     "amm",
-    "solidity",
-    "curve",
-    "index",
+    "custom-curve",
+    "weighted-pool",
+    "index-fund",
     "rebalancing",
-    "schedule",
-    "no-admin"
+    "liquidity-bootstrapping",
+    "liquidity-provider",
+    "solidity",
+    "foundry",
+    "defi"
   ],
   "scripts": {
     "build": "node web/build.mjs",

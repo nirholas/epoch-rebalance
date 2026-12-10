@@ -18,6 +18,14 @@ This hook needs `0x2a88` in those bits, from claiming:
 export PRIVATE_KEY=0x...
 export RPC_URL=https://mainnet.base.org
 
+# The constructor arguments (see .env.example). Times are Unix seconds and the
+# two lists must be the same length: here 80% on currency0 falling to 50%.
+export SCHEDULE_TIMES=1799000000,1801592000
+export SCHEDULE_WEIGHTS_BPS=8000,5000
+export SWAP_FEE_BPS=30
+export SHARE_NAME="Epoch LP"
+export SHARE_SYMBOL=EPOCH-LP
+
 # Dry run. Mines the salt, prints the address, sends nothing.
 forge script script/Deploy.s.sol --rpc-url $RPC_URL
 
