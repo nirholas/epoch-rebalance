@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {Script, console2} from "forge-std/Script.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {HookMiner} from "@uniswap/v4-periphery/test/shared/HookMiner.sol";
 
 import {Chains} from "src/libraries/Chains.sol";
@@ -30,31 +31,60 @@ import {EpochRebalanceHook} from "src/hooks/EpochRebalanceHook.sol";
  * Salt mining is a view loop that never reaches the chain, but it does consume script gas; some chains need
  * `--gas-limit 30000000000` or it fails with `EvmError: OutOfGas` inside the miner.
  *
- * Requires `PRIVATE_KEY` in the environment (or `--account` / `--ledger`). Re-running is safe: a hook already
+ * Requires `SCHEDULE_TIMES`, `SCHEDULE_WEIGHTS_BPS`, `SWAP_FEE_BPS`, `SHARE_NAME` and `SHARE_SYMBOL` in the
+ * environment: the weight schedule, the swap fee and the share token are constructor arguments that cannot change
+ * afterwards. For example, a glide from 80/20 to 50/50 over 30 days:
+ *
+ *   SCHEDULE_TIMES=1830000000,1832592000 SCHEDULE_WEIGHTS_BPS=8000,5000 SWAP_FEE_BPS=30 \
+ *   SHARE_NAME="Epoch LP" SHARE_SYMBOL=EPOCH-LP
+ *
+ * Also requires `PRIVATE_KEY` in the environment (or `--account` / `--ledger`). Re-running is safe: a hook already
  * deployed at its mined address is reported and skipped rather than redeployed.
  */
 contract DeployEpochRebalance is Script {
     uint160 internal constant FLAGS = uint160(Hooks.BEFORE_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG | Hooks.BEFORE_SWAP_FLAG | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG);
 
-    /// @notice Set before deploying: this is part of what the pool is, and it cannot change afterwards.
-    tuple[] public schedule_;
+    /// @notice The weight schedule from `SCHEDULE_TIMES` (ascending Unix timestamps in seconds, comma separated) and
+    /// `SCHEDULE_WEIGHTS_BPS` (the target weight on currency0 at each of those times, in basis points from 1000 to
+    /// 9000, comma separated, same length).
+    function scheduleFromEnv() public view returns (EpochRebalanceHook.Checkpoint[] memory) {
+        return buildSchedule(vm.envUint("SCHEDULE_TIMES", ","), vm.envUint("SCHEDULE_WEIGHTS_BPS", ","));
+    }
 
-    /// @notice Set before deploying: this is part of what the pool is, and it cannot change afterwards.
-    uint256 public _swapFeeBps;
+    /// @notice Pairs the two lists into the checkpoints the hook's constructor takes. The hook's constructor checks
+    /// the order and the weight band; this only refuses lists that do not line up or do not fit the field widths.
+    function buildSchedule(uint256[] memory times, uint256[] memory weightsBps)
+        public
+        pure
+        returns (EpochRebalanceHook.Checkpoint[] memory schedule)
+    {
+        require(times.length == weightsBps.length, "SCHEDULE_TIMES and SCHEDULE_WEIGHTS_BPS must be the same length");
+        schedule = new EpochRebalanceHook.Checkpoint[](times.length);
+        for (uint256 i = 0; i < times.length; i++) {
+            schedule[i] = EpochRebalanceHook.Checkpoint({
+                time: SafeCast.toUint64(times[i]),
+                weight0Bps: SafeCast.toUint16(weightsBps[i])
+            });
+        }
+    }
 
-    /// @notice Set before deploying: this is part of what the pool is, and it cannot change afterwards.
-    string public shareName;
-
-    /// @notice Set before deploying: this is part of what the pool is, and it cannot change afterwards.
-    string public shareSymbol;
-
+    /// @notice The rest of the pool's terms, from `SWAP_FEE_BPS` (basis points, below 10000), `SHARE_NAME` and
+    /// `SHARE_SYMBOL` (the ERC-20 liquidity share token).
+    function termsFromEnv() public view returns (uint256 swapFeeBps, string memory shareName, string memory shareSymbol) {
+        swapFeeBps = vm.envUint("SWAP_FEE_BPS");
+        shareName = vm.envString("SHARE_NAME");
+        shareSymbol = vm.envString("SHARE_SYMBOL");
+    }
 
     function run() external {
         IPoolManager manager = Chains.poolManager(block.chainid);
         require(address(manager) != address(0), "no Uniswap v4 PoolManager known for this chain");
 
+        EpochRebalanceHook.Checkpoint[] memory schedule = scheduleFromEnv();
+        (uint256 swapFeeBps, string memory shareName, string memory shareSymbol) = termsFromEnv();
+
         bytes memory creationCode = type(EpochRebalanceHook).creationCode;
-        bytes memory constructorArgs = abi.encode(manager, schedule_, _swapFeeBps, shareName, shareSymbol);
+        bytes memory constructorArgs = abi.encode(manager, schedule, swapFeeBps, shareName, shareSymbol);
 
         (address predicted, bytes32 salt) =
             HookMiner.find(Chains.CREATE2_DEPLOYER, FLAGS, creationCode, constructorArgs);
@@ -69,7 +99,7 @@ contract DeployEpochRebalance is Script {
         }
 
         vm.startBroadcast();
-        EpochRebalanceHook hook = new EpochRebalanceHook{salt: salt}(manager, schedule_, _swapFeeBps, shareName, shareSymbol);
+        EpochRebalanceHook hook = new EpochRebalanceHook{salt: salt}(manager, schedule, swapFeeBps, shareName, shareSymbol);
         vm.stopBroadcast();
 
         require(address(hook) == predicted, "mined address did not match the deployment");
